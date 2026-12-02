@@ -550,7 +550,7 @@
             "value": "All"
           }
         ],
-        "query": "SELECT 'All' AS __text, 'All' AS __value UNION SELECT full_name AS __text, id::text AS __value FROM users;",
+        "query": "SELECT 'All' AS __text, 'All' AS __value UNION SELECT id::text AS __text, id::text AS __value FROM users WHERE role = 'OWNER';",
         "datasource": { "type": "postgres", "uid": "CodeBridge-Identity" },
         "refresh": 1,
         "type": "query"
