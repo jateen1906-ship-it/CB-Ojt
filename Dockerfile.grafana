@@ -12,4 +12,6 @@ COPY infrastructure/monitoring/grafana/provisioning/dashboards /etc/grafana/prov
 COPY infrastructure/monitoring/grafana/dashboards/codebridge-platform-analytics.json /var/lib/grafana/dashboards/codebridge-platform-analytics.json
 
 # Render injects $PORT; Grafana reads GF_SERVER_HTTP_PORT.
-ENTRYPOINT ["/bin/sh", "-c", "export GF_SERVER_HTTP_PORT=${PORT:-3000}; exec /run.sh"]
+# Neon needs the endpoint id when the client (Grafana's lib/pq) sends no SNI; it is passed
+# as "endpoint=<id>;<password>". Without it Neon replies with SCRAM i=1 and every query fails.
+ENTRYPOINT ["/bin/sh", "-c", "export GF_SERVER_HTTP_PORT=${PORT:-3000}; EP=$(echo \"$POSTGRES_HOST\" | cut -d. -f1 | sed 's/-pooler$//'); case \"$POSTGRES_HOST\" in *neon.tech*) export GRAFANA_DB_PASSWORD_NEON=\"endpoint=$EP;$GRAFANA_DB_PASSWORD\";; *) export GRAFANA_DB_PASSWORD_NEON=\"$GRAFANA_DB_PASSWORD\";; esac; exec /run.sh"]
