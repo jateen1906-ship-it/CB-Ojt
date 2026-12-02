@@ -15,6 +15,7 @@ from app.core.security import AuthenticatedUser, get_request_id
 from app.schemas.assignment import AssignmentResponse, SelectFreelancerRequest
 from app.schemas.common import ErrorResponse
 from app.schemas.project import ProjectResponse
+from app.services.application_service import ApplicationService
 from app.services.assignment_service import AssignmentService
 from app.services.project_service import ProjectService
 
@@ -70,31 +71,21 @@ async def select_freelancer(
     "/{project_id}/accept",
     response_model=ProjectResponse,
     status_code=status.HTTP_200_OK,
-    summary="Accept an OPEN project task (FREELANCER only)",
+    summary="Request an OPEN project (FREELANCER only) - files an application",
     description=(
-        "Allows an authenticated FREELANCER to accept an OPEN project, creating an ACTIVE "
-        "Assignment and transitioning project status to IN_PROGRESS."
+        "Freelancers can no longer self-assign. This files (or returns) a PENDING application; "
+        "the project owner must accept it before the freelancer is assigned."
     ),
 )
 async def accept_project(
     project_id: uuid.UUID,
-    request: Request,
     current_freelancer: AuthenticatedUser = Depends(require_freelancer),
     session: AsyncSession = Depends(get_db_session),
     identity_client: IdentityClient = Depends(get_identity_client),
     settings: Settings = Depends(get_settings),
 ) -> ProjectResponse:
-    assignment_service = AssignmentService(session, identity_client)
-    await assignment_service.accept_project(
-        project_id=project_id,
-        freelancer=current_freelancer,
-        request_id=get_request_id(request),
+    await ApplicationService(session, settings, identity_client).apply(
+        project_id=project_id, freelancer=current_freelancer, message=None
     )
-    redis_mgr = getattr(request.app.state, "redis_manager", None)
-    if redis_mgr and redis_mgr.is_available:
-        await redis_mgr.delete_pattern("codebridge:projects:list:*")
-        await redis_mgr.delete_pattern(f"codebridge:project:{project_id}")
-
     project_service = ProjectService(session, settings, identity_client=identity_client)
     return await project_service.get_project(project_id=project_id, viewer=current_freelancer)
-
