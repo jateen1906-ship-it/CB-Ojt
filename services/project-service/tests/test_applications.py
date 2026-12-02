@@ -81,3 +81,13 @@ async def test_reject_and_direct_hire(client: httpx.AsyncClient) -> None:
     assert hire.json()["freelancer_id"] == str(FREELANCER_ID)
     project = await client.get(f"/api/v1/projects/{pid}", headers=auth_headers(OWNER_TOKEN))
     assert project.json()["status"] == "IN_PROGRESS"
+
+
+@pytest.mark.asyncio
+async def test_legacy_accept_only_files_application(client: httpx.AsyncClient) -> None:
+    pid = await _open_project(client)
+    res = await client.post(f"/api/v1/projects/{pid}/accept", headers=auth_headers(FREELANCER_TOKEN))
+    assert res.status_code == 200, res.text
+    assert res.json()["status"] == "OPEN"
+    mine = await client.get("/api/v1/applications/mine", headers=auth_headers(FREELANCER_TOKEN))
+    assert mine.json()["items"][0]["status"] == "PENDING"
