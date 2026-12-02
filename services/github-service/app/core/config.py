@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     # Synchronous HTTP/REST peer integrations
     IDENTITY_SERVICE_URL: str = "http://localhost:8001"
     PROJECT_SERVICE_URL: str = "http://localhost:8002"
+    REVIEW_SERVICE_URL: str = "http://localhost:8006"
     SERVICE_CLIENT_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0.0, le=60.0)
 
     # GitHub OAuth App & GitHub API settings
