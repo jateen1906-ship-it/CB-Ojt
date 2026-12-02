@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Header, Request, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
 from app.core.dependencies import require_authenticated, require_owner_or_admin
+from app.core.exceptions import ForbiddenError, ValidationError
+from app.models.payment import EscrowMilestone, EscrowPayment
 from app.core.security import AuthenticatedUser
 from app.schemas.payment import (
     AutoReleaseExecutionRequest,
@@ -51,35 +55,58 @@ async def get_payment_summary(
     user: AuthenticatedUser = Depends(require_authenticated),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict:
-    """Return consolidated payment & escrow summary for authenticated user."""
-    redis_mgr = getattr(request.app.state, "redis_manager", None)
-    cache_key = f"codebridge:payment:summary:{user.id}"
+    """Return consolidated payment & escrow summary for authenticated user (not cached: it must
+    reflect escrow transitions immediately)."""
+    stmt = select(EscrowPayment).order_by(EscrowPayment.created_at.desc()).limit(200)
+    if user.role == "OWNER":
+        stmt = stmt.where(EscrowPayment.owner_id == user.id)
+    elif user.role == "FREELANCER":
+        stmt = stmt.where(EscrowPayment.freelancer_id == user.id)
+    escrows = list((await session.execute(stmt)).scalars().all())
 
-    if redis_mgr and redis_mgr.is_available:
-        cached = await redis_mgr.get_json(cache_key)
-        if cached is not None:
-            return cached
+    now = datetime.now(UTC)
+    totals = {"CREATED": 0.0, "FUNDED": 0.0, "HELD": 0.0, "RELEASE_PENDING": 0.0, "RELEASED": 0.0, "REFUNDED": 0.0}
+    released_this_month = 0.0
+    for escrow in escrows:
+        amount = float(escrow.amount)
+        if escrow.status in totals:
+            totals[escrow.status] += amount
+        released = escrow.released_at
+        if escrow.status == "RELEASED" and released is not None:
+            released = released if released.tzinfo else released.replace(tzinfo=UTC)
+            if released.year == now.year and released.month == now.month:
+                released_this_month += amount
 
+    currencies = {escrow.currency for escrow in escrows}
+    held = totals["FUNDED"] + totals["HELD"]
     summary = {
-        "total_spent": 0.0,
-        "total_escrow": 0.0,
-        "held_amount": 0.0,
-        "released_amount": 0.0,
-        "refunded_amount": 0.0,
-        "active_escrows": 0,
-        "currency": "USD",
-        "transactions_count": 0,
-        "authorized": 0.0,
-        "held": 0.0,
-        "pendingRelease": 0.0,
-        "released": 0.0,
-        "releasedThisMonth": 0.0,
-        "items": [],
+        "total_spent": totals["RELEASED"],
+        "total_escrow": held + totals["RELEASE_PENDING"],
+        "held_amount": held,
+        "released_amount": totals["RELEASED"],
+        "refunded_amount": totals["REFUNDED"],
+        "active_escrows": sum(
+            1 for escrow in escrows if escrow.status in {"CREATED", "FUNDED", "HELD", "RELEASE_PENDING"}
+        ),
+        "currency": currencies.pop() if len(currencies) == 1 else "INR",
+        "transactions_count": len(escrows),
+        "authorized": totals["CREATED"],
+        "held": held,
+        "pendingRelease": totals["RELEASE_PENDING"],
+        "released": totals["RELEASED"],
+        "releasedThisMonth": released_this_month,
+        "items": [
+            {
+                "id": str(escrow.id),
+                "projectId": str(escrow.project_id),
+                "projectTitle": None,
+                "amount": float(escrow.amount),
+                "currency": escrow.currency,
+                "status": escrow.status.lower(),
+            }
+            for escrow in escrows[:50]
+        ],
     }
-
-    if redis_mgr and redis_mgr.is_available:
-        await redis_mgr.set_json(cache_key, summary, ttl_seconds=60)
-
     return summary
 
 
@@ -237,14 +264,38 @@ async def get_escrow_transactions(
 @router.get("/payments/escrow/{task_id}", summary="Get task escrow payment status alias")
 async def get_task_escrow_status(
     task_id: str,
+    request: Request,
     user: AuthenticatedUser = Depends(require_authenticated),
+    session: AsyncSession = Depends(get_db_session),
 ) -> dict:
-    from datetime import datetime, timezone
+    """Escrow state for a task (= project) as shown in the freelancer workspace.
+
+    Returns ``{"status": "none"}`` when the owner has not created an escrow yet.
+    """
+    try:
+        project_id = uuid.UUID(task_id)
+    except ValueError as exc:
+        raise ValidationError("task_id must be a valid project UUID.", error_code="INVALID_TASK_ID") from exc
+
+    listing = await _service(request, session).list_project_escrows(
+        project_id=project_id,
+        user=user,
+        request_id=getattr(request.state, "request_id", None),
+    )
+    active = [item for item in listing.items if item.status not in {"CANCELLED"}]
+    if not active:
+        return {"status": "none", "reward": None, "amount": None, "currency": None, "escrowId": None}
+
+    escrow = max(active, key=lambda item: item.created_at)
     return {
-        "status": "funded",
-        "reward": 4500.0,
-        "currency": "USD",
-        "fundedAt": datetime.now(timezone.utc).isoformat(),
+        "status": escrow.status.lower(),
+        "escrowId": str(escrow.id),
+        "reward": float(escrow.amount),
+        "amount": float(escrow.amount),
+        "currency": escrow.currency,
+        "fundedAt": escrow.funded_at.isoformat() if escrow.funded_at else None,
+        "heldAt": escrow.held_at.isoformat() if escrow.held_at else None,
+        "releasedAt": escrow.released_at.isoformat() if escrow.released_at else None,
     }
 
 
@@ -382,6 +433,22 @@ async def get_developer_tds(
     session: AsyncSession = Depends(get_db_session),
 ) -> DeveloperTdsSummaryResponse:
     """Inspect cumulative annual Section 194-O TDS compliance and deductions."""
+    if user.role != "ADMIN" and user.id != developer_id:
+        # A paying owner may inspect TDS for a developer they actually have payouts with.
+        has_relationship = False
+        if user.role == "OWNER":
+            has_relationship = (
+                await session.execute(
+                    select(EscrowMilestone.id)
+                    .where(
+                        EscrowMilestone.owner_id == user.id,
+                        EscrowMilestone.developer_id == developer_id,
+                    )
+                    .limit(1)
+                )
+            ).first() is not None
+        if not has_relationship:
+            raise ForbiddenError("You may only view TDS for yourself or developers you have paid.")
     return await _service(request, session).get_developer_tds_summary(
         developer_id=developer_id,
     )

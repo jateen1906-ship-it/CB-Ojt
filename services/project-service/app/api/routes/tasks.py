@@ -1,168 +1,158 @@
-"""Tasks routes under /api/v1/tasks matching freelancer workspace and dashboard contracts."""
+"""Tasks routes under /api/v1/tasks matching the freelancer workspace and dashboard contracts.
+
+A "task" is the freelancer-facing view of a project. Every response is scoped to the caller:
+freelancers only see projects they are (or were) assigned to, owners only see their own
+projects, and admins see recent platform projects.
+"""
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import Settings
 from app.core.database import get_db_session
-from app.core.dependencies import require_any_authenticated
-from app.core.security import AuthenticatedUser
-from app.models.project import Project
+from app.core.dependencies import get_settings, require_any_authenticated
+from app.core.exceptions import ProjectNotFoundError
+from app.core.security import AuthenticatedUser, UserRole
+from app.models.assignment import Assignment, AssignmentStatus
+from app.models.project import Project, ProjectStatus
+from app.services.project_service import ProjectService
 
 router = APIRouter(prefix="/tasks", tags=["Tasks"])
 
+_TASK_LIST_LIMIT = 50
+
+_STATUS_TO_TASK_STATUS = {
+    ProjectStatus.OPEN: "in_progress",
+    ProjectStatus.ASSIGNED: "in_progress",
+    ProjectStatus.IN_PROGRESS: "in_progress",
+    ProjectStatus.CHANGES_REQUESTED: "in_progress",
+    ProjectStatus.COMPLETED: "completed",
+    ProjectStatus.CANCELLED: "completed",
+}
+
+
+def _due_iso(proj: Project) -> str:
+    return datetime.combine(proj.deadline, datetime.min.time(), tzinfo=UTC).isoformat()
+
 
 def _to_task_summary(proj: Project) -> dict[str, Any]:
-    due_iso = (
-        datetime.combine(proj.deadline, datetime.min.time(), tzinfo=UTC).isoformat()
-        if proj.deadline
-        else (datetime.now(UTC) + timedelta(days=5)).isoformat()
-    )
-    status_str = str(getattr(proj.status, "value", proj.status) or "").upper()
-    status_map = {
-        "DRAFT": "in_progress",
-        "OPEN": "in_progress",
-        "ASSIGNED": "in_progress",
-        "IN_PROGRESS": "in_progress",
-        "CHANGES_REQUESTED": "in_progress",
-        "SUBMITTED": "in_review",
-        "UNDER_REVIEW": "in_review",
-        "VERIFIED": "completed",
-        "COMPLETED": "completed",
-        "CLOSED": "completed",
-    }
-    task_status = status_map.get(status_str, "in_progress")
-
     return {
         "id": str(proj.id),
         "title": proj.title,
         "projectTitle": proj.title,
-        "status": task_status,
+        "status": _STATUS_TO_TASK_STATUS.get(proj.status, "in_progress"),
+        "projectStatus": proj.status.value,
         "reward": float(proj.budget),
-        "dueAt": due_iso,
+        "currency": proj.currency,
+        "dueAt": _due_iso(proj),
     }
 
 
-@router.get("/mine", summary="List tasks assigned to the caller")
-@router.get("/mine/", summary="List tasks assigned to the caller (slash)")
+@router.get("/mine", summary="List tasks visible to the caller")
+@router.get("/mine/", summary="List tasks visible to the caller (slash)", include_in_schema=False)
 async def get_my_tasks(
     current_user: AuthenticatedUser = Depends(require_any_authenticated),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
-    stmt = select(Project).order_by(Project.created_at.desc()).limit(20)
-    result = await session.execute(stmt)
-    projects = result.scalars().all()
+    stmt = select(Project).order_by(Project.created_at.desc()).limit(_TASK_LIST_LIMIT)
+    if current_user.role == UserRole.FREELANCER:
+        stmt = stmt.where(
+            Project.id.in_(
+                select(Assignment.project_id).where(
+                    Assignment.freelancer_id == current_user.id,
+                    Assignment.status.in_([AssignmentStatus.ACTIVE, AssignmentStatus.COMPLETED]),
+                )
+            )
+        )
+    elif current_user.role == UserRole.OWNER:
+        stmt = stmt.where(Project.owner_id == current_user.id)
 
-    items = [_to_task_summary(p) for p in projects]
-    if not items:
-        three_days = (datetime.now(UTC) + timedelta(days=3)).isoformat()
-        items = [
-            {
-                "id": "t1",
-                "title": "Fix duplicate payment webhook retries",
-                "projectTitle": "Payments webhook retries",
-                "status": "in_progress",
-                "reward": 4500,
-                "dueAt": three_days,
-            }
-        ]
-    return {"items": items}
+    projects = (await session.execute(stmt)).scalars().all()
+    return {"items": [_to_task_summary(p) for p in projects]}
 
 
 @router.get("/{task_id}", summary="Get detailed task specification")
 async def get_task_detail(
     task_id: str,
+    request: Request,
     current_user: AuthenticatedUser = Depends(require_any_authenticated),
     session: AsyncSession = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
-    proj = None
     try:
-        pid = uuid.UUID(task_id)
-        stmt = select(Project).options(selectinload(Project.requirements)).where(Project.id == pid)
-        proj = (await session.execute(stmt)).scalar_one_or_none()
-    except Exception:
-        pass
+        project_id = uuid.UUID(task_id)
+    except ValueError as exc:
+        raise ProjectNotFoundError() from exc
 
-    now = datetime.now(UTC)
-    three_days = (now + timedelta(days=3)).isoformat()
+    # Reuses the canonical read-access rules (owner / assigned freelancer / OPEN / admin).
+    service = ProjectService(
+        session,
+        settings,
+        identity_client=getattr(request.app.state, "identity_client", None),
+    )
+    project_view = await service.get_project(project_id=project_id, viewer=current_user)
 
-    if proj:
-        summary = _to_task_summary(proj)
-        slug = proj.title.lower().replace(" ", "-")[:25]
-        return {
-            **summary,
-            "ownerName": "Project Owner",
-            "stack": proj.requirements.required_skills if proj.requirements else ["Python", "FastAPI"],
-            "repo": {
-                "name": f"codebridge/{slug}",
-                "branch": "main",
-                "commit": "a1b2c3d",
-            },
-            "brief": [
-                proj.description,
-                f"Expected result: {proj.expected_result}",
-            ],
-            "criteria": [
-                {
-                    "id": "C1",
-                    "text": "Code executes and passes unit tests",
-                    "testIds": ["test_basic_execution"],
-                    "required": True,
-                }
-            ],
-            "history": [
-                {
-                    "at": proj.created_at.isoformat(),
-                    "type": "created",
-                    "text": "Project created by owner",
-                }
-            ],
-        }
+    stmt = (
+        select(Project)
+        .options(selectinload(Project.assignments))
+        .where(Project.id == project_id)
+    )
+    proj = (await session.execute(stmt)).scalar_one_or_none()
+    if proj is None:
+        raise ProjectNotFoundError()
+
+    expected_result = project_view.expected_result
+    criteria_lines = [
+        line.strip(" -*\t")
+        for line in (expected_result or "").splitlines()
+        if line.strip(" -*\t")
+    ] or [expected_result]
+    criteria = [
+        {"id": f"C{index}", "text": text, "testIds": [], "required": True}
+        for index, text in enumerate(criteria_lines, start=1)
+    ]
+
+    history: list[dict[str, Any]] = [
+        {"at": proj.created_at.isoformat(), "type": "created", "text": "Project created by owner"}
+    ]
+    if proj.published_at:
+        history.append(
+            {"at": proj.published_at.isoformat(), "type": "published", "text": "Project published"}
+        )
+    for assignment in sorted(proj.assignments or [], key=lambda a: a.assigned_at):
+        history.append(
+            {
+                "at": assignment.assigned_at.isoformat(),
+                "type": "assigned",
+                "text": f"Freelancer assignment {assignment.status.value.lower()}",
+            }
+        )
+    if proj.closed_at:
+        history.append(
+            {
+                "at": proj.closed_at.isoformat(),
+                "type": proj.status.value.lower(),
+                "text": f"Project {proj.status.value.lower().replace('_', ' ')}",
+            }
+        )
 
     return {
-        "id": task_id,
-        "title": "Fix duplicate payment webhook retries" if task_id == "t1" else f"Task {task_id}",
-        "projectTitle": "Payments webhook retries",
-        "status": "in_progress",
-        "reward": 4500,
-        "dueAt": three_days,
-        "ownerName": "Meera Shah",
-        "stack": ["Python", "FastAPI", "PostgreSQL"],
-        "repo": {
-            "name": "acme/payments-api",
-            "branch": "main",
-            "commit": "a1b2c3d",
-        },
-        "brief": [
-            "The payment gateway provider delivers webhook events with at-least-once semantics.",
-            "The incoming webhook endpoint processes every single delivery without checking for previous executions.",
-            "Ensure signature validation immediately rejects invalid requests and records processed event IDs in an idempotent store.",
-        ],
-        "criteria": [
-            {
-                "id": "C1",
-                "text": "Duplicate webhook events are processed only once",
-                "testIds": ["test_webhook_idempotent_duplicate_event"],
-                "required": True,
-            },
-            {
-                "id": "C2",
-                "text": "Retries use exponential backoff and stop after 5 attempts",
-                "testIds": ["test_retry_backoff_schedule"],
-                "required": True,
-            },
-        ],
-        "history": [
-            {
-                "at": now.isoformat(),
-                "type": "assigned",
-                "text": "Assigned to freelancer",
-            }
-        ],
+        **_to_task_summary(proj),
+        "ownerId": str(proj.owner_id),
+        "ownerName": "Project owner",
+        "freelancerName": project_view.freelancerName,
+        "stack": list(project_view.required_skills),
+        # The connected repository (if any) is served by GitHub Service at
+        # /projects/{id}/github/status; these fields are placeholders until it is connected.
+        "repo": {"name": "", "branch": "", "commit": ""},
+        "brief": [proj.description, f"Expected result: {expected_result}"],
+        "criteria": criteria,
+        "history": history,
     }

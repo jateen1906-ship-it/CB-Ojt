@@ -279,3 +279,38 @@ async def test_snapshot_archive_access_control_and_redirect_safety(
             )
             assert bad_redir.status_code == 502
 
+
+
+@pytest.mark.asyncio
+async def test_assigned_freelancer_has_read_only_repository_access(client: AsyncClient) -> None:
+    from tests.conftest import ASSIGNED_PROJECT_ID, TEST_OTHER_FREELANCER_TOKEN
+
+    await connect_owner_github_account(client)
+    connected = await client.post(
+        f"/api/v1/projects/{ASSIGNED_PROJECT_ID}/github/connect",
+        json={"github_repository_id": 1001, "full_name": "alice-gh/sample-api"},
+        headers=auth_headers(TEST_OWNER_TOKEN),
+    )
+    assert connected.status_code == 201
+
+    for path in ("branches", "contents", "commits"):
+        allowed = await client.get(
+            f"/api/v1/projects/{ASSIGNED_PROJECT_ID}/github/{path}",
+            headers=auth_headers(TEST_FREELANCER_TOKEN),
+        )
+        assert allowed.status_code == 200, (path, allowed.text)
+        assert "gho_" not in allowed.text
+
+        for token in (TEST_OTHER_FREELANCER_TOKEN, TEST_ADMIN_TOKEN, TEST_OTHER_OWNER_TOKEN):
+            denied = await client.get(
+                f"/api/v1/projects/{ASSIGNED_PROJECT_ID}/github/{path}",
+                headers=auth_headers(token),
+            )
+            assert denied.status_code == 403, (path, token, denied.text)
+
+    # Write actions remain owner-only.
+    disconnect = await client.delete(
+        f"/api/v1/projects/{ASSIGNED_PROJECT_ID}/github/disconnect",
+        headers=auth_headers(TEST_FREELANCER_TOKEN),
+    )
+    assert disconnect.status_code == 403

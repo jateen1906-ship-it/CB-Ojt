@@ -178,3 +178,47 @@ async def test_get_nonexistent_freelancer_returns_404(client: httpx.AsyncClient)
     res = await client.get(f"/api/v1/freelancers/{uuid.uuid4()}")
     assert res.status_code == 404
     assert res.json()["error"]["code"] == "USER_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_talent_matches_rank_real_profiles_by_skill_overlap(client: httpx.AsyncClient) -> None:
+    await _register_and_update_freelancer(
+        client,
+        full_name="Zed Frontend",
+        email="zed@example.com",
+        bio="React and TypeScript.",
+        skills=["React", "TypeScript"],
+        experience_years=2,
+        availability="AVAILABLE",
+    )
+    backend = await _register_and_update_freelancer(
+        client,
+        full_name="Ava Backend",
+        email="ava@example.com",
+        bio="APIs in Python.",
+        skills=["Python", "FastAPI", "PostgreSQL"],
+        experience_years=6,
+        availability="AVAILABLE",
+    )
+
+    project_id = uuid.uuid4()
+    resp = await client.get(f"/api/v1/talent/matches/{project_id}", params={"skills": "python, fastapi"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert [item["fullName"] for item in body] == ["Ava Backend", "Zed Frontend"]
+
+    top = body[0]
+    assert top["id"] == backend["user"]["id"]
+    assert top["matchedSkills"] == ["FastAPI", "Python"]
+    assert top["matchScore"] == 100
+    assert body[1]["matchScore"] == 0
+    # Data Identity Service does not track is never invented.
+    assert top["rating"] is None and top["hourlyRate"] is None and top["minBudget"] is None
+    assert top["githubVerified"] is False
+
+    unranked = await client.get(f"/api/v1/talent/matches/{project_id}")
+    assert unranked.status_code == 200
+    assert all(item["matchScore"] is None for item in unranked.json())
+
+    invalid = await client.get("/api/v1/talent/matches/not-a-uuid")
+    assert invalid.status_code == 422

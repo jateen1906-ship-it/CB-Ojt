@@ -58,6 +58,9 @@ class Settings(BaseSettings):
     WORKSPACE_DOCKER_MODE: Literal["docker", "mock"] = "mock"
     # Explicit opt-in for PaaS hosts (e.g. Render) that have no Docker daemon.
     WORKSPACE_ALLOW_MOCK_IN_PRODUCTION: bool = False
+    # Running repository tests directly on the service host executes untrusted code outside any
+    # sandbox. Unset = allowed only in development/test; production must use docker mode.
+    WORKSPACE_ALLOW_HOST_TEST_EXECUTION: bool | None = None
     WORKSPACE_STORAGE_ROOT: str = "./workspace_data"
     WORKSPACE_DEFAULT_IMAGE: str = "python:3.13-slim"
     WORKSPACE_ALLOWED_IMAGES: str = "python:3.13-slim,node:20-slim,ubuntu:24.04"
@@ -74,6 +77,12 @@ class Settings(BaseSettings):
     WORKSPACE_MAX_EXTRACT_FILES: int = Field(default=2000, ge=1, le=20000)
     WORKSPACE_MAX_COMPRESSION_RATIO: float = Field(default=50.0, ge=2.0, le=500.0)
     WORKSPACE_LOG_TAIL_LINES: int = Field(default=200, ge=10, le=1000)
+
+    @property
+    def host_test_execution_allowed(self) -> bool:
+        if self.WORKSPACE_ALLOW_HOST_TEST_EXECUTION is not None:
+            return self.WORKSPACE_ALLOW_HOST_TEST_EXECUTION
+        return self.APP_ENV in {"development", "test"}
 
     @property
     def allowed_image_set(self) -> frozenset[str]:
