@@ -1,5 +1,6 @@
 """ORM model exports for Review Service and Alembic autogenerate discovery."""
 
+from app.models.artifact import SubmissionArtifact
 from app.models.base import Base
 from app.models.review import Review, ReviewComment, ReviewDecision, ReviewEvent
 from app.models.submission import (
@@ -10,6 +11,7 @@ from app.models.submission import (
 )
 
 __all__ = [
+    "SubmissionArtifact",
     "Base",
     "FileChangeType",
     "Review",

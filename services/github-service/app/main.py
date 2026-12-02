@@ -11,6 +11,7 @@ from app.api.routes import (
     health_router,
     oauth_router,
     project_github_router,
+    pull_requests_router,
     repositories_router,
 )
 from app.clients.github_client import GitHubHTTPClient
@@ -106,6 +107,7 @@ def create_app(
     api_v1_router = APIRouter(prefix=resolved_settings.API_V1_PREFIX)
     api_v1_router.include_router(oauth_router)
     api_v1_router.include_router(repositories_router)
+    api_v1_router.include_router(pull_requests_router)
     api_v1_router.include_router(project_github_router)
     application.include_router(api_v1_router)
 

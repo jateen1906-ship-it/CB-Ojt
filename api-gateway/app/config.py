@@ -66,7 +66,7 @@ class Settings(BaseSettings):
     )
 
     # HTTPX transport configuration
-    REQUEST_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0.0, le=300.0)
+    REQUEST_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0.0, le=300.0)
     CONNECT_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0.0, le=60.0)
     HTTP_MAX_CONNECTIONS: int = Field(default=100, ge=1, le=2000)
     HTTP_MAX_KEEPALIVE_CONNECTIONS: int = Field(default=20, ge=0, le=500)

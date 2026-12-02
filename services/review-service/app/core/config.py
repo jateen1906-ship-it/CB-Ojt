@@ -53,6 +53,11 @@ class Settings(BaseSettings):
     WORKSPACE_SERVICE_URL: str = "http://localhost:8005"
     NOTIFICATION_SERVICE_URL: str = "http://localhost:8009"
     AUDIT_SERVICE_URL: str = "http://localhost:8011"
+
+    # AI code review of uploaded archives (Gemini). Without a key a static review runs instead.
+    GEMINI_API_KEY: str | None = None
+    GEMINI_MODEL: str = "gemini-2.5-flash"
+    MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024
     SERVICE_CLIENT_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0.0, le=60.0)
     INTERNAL_SERVICE_KEY: str = _DEV_INTERNAL_KEY
 
