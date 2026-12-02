@@ -62,6 +62,72 @@ class WorkspaceClient:
                     error_code="WORKSPACE_PROJECT_MISMATCH",
                 )
 
+    @staticmethod
+    def _auth_headers(access_token: str, request_id: str | None) -> dict[str, str]:
+        headers = {"Authorization": f"Bearer {access_token}"}
+        if request_id:
+            headers["X-Request-ID"] = request_id
+        return headers
+
+    async def get_active_workspace(
+        self,
+        *,
+        project_id: uuid.UUID,
+        access_token: str,
+        request_id: str | None = None,
+    ) -> dict | None:
+        """Return the project's READY/RUNNING workspace, or None if there is none or it is unreachable."""
+        try:
+            async with httpx.AsyncClient(
+                base_url=self._base_url,
+                timeout=self._timeout,
+                transport=self._transport,
+            ) as client:
+                response = await client.get(
+                    f"/api/v1/workspace/projects/{project_id}",
+                    headers=self._auth_headers(access_token, request_id),
+                )
+        except httpx.RequestError:
+            logger.warning("Workspace lookup skipped due to unreachable Workspace Service")
+            return None
+        if response.status_code != 200:
+            return None
+        items = response.json().get("items") or []
+        for item in items:
+            if str(item.get("status", "")).upper() in {"READY", "RUNNING"}:
+                return item
+        return None
+
+    async def run_tests(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        access_token: str,
+        request_id: str | None = None,
+        runner: str = "pytest",
+        timeout_seconds: int = 60,
+    ) -> tuple[int, dict]:
+        """Execute the workspace test runner; returns (http_status, json_body)."""
+        try:
+            async with httpx.AsyncClient(
+                base_url=self._base_url,
+                # Allow the full runner timeout plus network headroom.
+                timeout=httpx.Timeout(float(timeout_seconds) + 30.0),
+                transport=self._transport,
+            ) as client:
+                response = await client.post(
+                    f"/api/v1/workspace/{workspace_id}/run-tests",
+                    headers=self._auth_headers(access_token, request_id),
+                    json={"runner": runner, "timeout_seconds": timeout_seconds},
+                )
+        except httpx.RequestError:
+            return 503, {"error": {"message": "Workspace Service is unreachable."}}
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        return response.status_code, body if isinstance(body, dict) else {}
+
 
 class TelemetryRelayClient:
     """Non-blocking synchronous HTTPX emitter for notification-service and audit-service."""

@@ -32,6 +32,20 @@ from app.services.project_service import ProjectService
 router = APIRouter(prefix="/projects", tags=["Projects"])
 
 
+async def invalidate_project_caches(request: Request, project_id: uuid.UUID | None = None) -> None:
+    """Drop cached project lists (and any legacy per-project entry) after a mutation.
+
+    List caches are keyed per viewer, so every mutation must clear them or users keep seeing
+    stale statuses for up to the cache TTL.
+    """
+    redis_mgr = getattr(request.app.state, "redis_manager", None)
+    if not (redis_mgr and redis_mgr.is_available):
+        return
+    await redis_mgr.delete_pattern("codebridge:projects:list:*")
+    if project_id is not None:
+        await redis_mgr.delete_pattern(f"codebridge:project:{project_id}")
+
+
 @router.post(
     "",
     response_model=ProjectResponse,
@@ -59,10 +73,7 @@ async def create_project(
     service = ProjectService(session, settings)
     created = await service.create_project(owner=current_owner, payload=payload)
 
-    # Invalidate cached lists
-    redis_mgr = getattr(request.app.state, "redis_manager", None)
-    if redis_mgr and redis_mgr.is_available:
-        await redis_mgr.delete_pattern("codebridge:projects:list:*")
+    await invalidate_project_caches(request)
 
     # Publish Kafka event
     producer = getattr(request.app.state, "kafka_producer", None)
@@ -171,25 +182,14 @@ async def get_project(
     session: AsyncSession = Depends(get_db_session),
     settings: Settings = Depends(get_settings),
 ) -> ProjectResponse:
-    redis_mgr = getattr(request.app.state, "redis_manager", None)
-    cache_key = f"codebridge:project:{project_id}"
-
-    if redis_mgr and redis_mgr.is_available:
-        cached = await redis_mgr.get_json(cache_key)
-        if cached is not None:
-            return ProjectResponse.model_validate(cached)
-
+    # Deliberately NOT cached: the response depends on the viewer's authorization, and project
+    # status changes driven by other services must be visible immediately to workflow callers.
     service = ProjectService(
         session,
         settings,
         identity_client=getattr(request.app.state, "identity_client", None),
     )
-    result = await service.get_project(project_id=project_id, viewer=current_user)
-
-    if redis_mgr and redis_mgr.is_available:
-        await redis_mgr.set_json(cache_key, result.model_dump(mode="json"), ttl_seconds=settings.CACHE_DEFAULT_TTL_SECONDS)
-
-    return result
+    return await service.get_project(project_id=project_id, viewer=current_user)
 
 
 @router.patch(
@@ -212,6 +212,7 @@ async def get_project(
     },
 )
 async def update_project(
+    request: Request,
     project_id: uuid.UUID,
     payload: ProjectUpdateRequest,
     current_owner: AuthenticatedUser = Depends(require_owner),
@@ -219,11 +220,13 @@ async def update_project(
     settings: Settings = Depends(get_settings),
 ) -> ProjectResponse:
     service = ProjectService(session, settings)
-    return await service.update_project(
+    result = await service.update_project(
         project_id=project_id,
         owner=current_owner,
         payload=payload,
     )
+    await invalidate_project_caches(request, project_id)
+    return result
 
 
 @router.post(
@@ -245,13 +248,16 @@ async def update_project(
     },
 )
 async def publish_project(
+    request: Request,
     project_id: uuid.UUID,
     current_owner: AuthenticatedUser = Depends(require_owner),
     session: AsyncSession = Depends(get_db_session),
     settings: Settings = Depends(get_settings),
 ) -> ProjectResponse:
     service = ProjectService(session, settings)
-    return await service.publish_project(project_id=project_id, owner=current_owner)
+    result = await service.publish_project(project_id=project_id, owner=current_owner)
+    await invalidate_project_caches(request, project_id)
+    return result
 
 
 @router.post(
@@ -273,13 +279,16 @@ async def publish_project(
     },
 )
 async def cancel_project(
+    request: Request,
     project_id: uuid.UUID,
     current_owner: AuthenticatedUser = Depends(require_owner),
     session: AsyncSession = Depends(get_db_session),
     settings: Settings = Depends(get_settings),
 ) -> ProjectResponse:
     service = ProjectService(session, settings)
-    return await service.cancel_project(project_id=project_id, owner=current_owner)
+    result = await service.cancel_project(project_id=project_id, owner=current_owner)
+    await invalidate_project_caches(request, project_id)
+    return result
 
 
 @router.delete(
@@ -301,6 +310,7 @@ async def cancel_project(
     },
 )
 async def delete_project(
+    request: Request,
     project_id: uuid.UUID,
     current_owner: AuthenticatedUser = Depends(require_owner),
     session: AsyncSession = Depends(get_db_session),
@@ -308,6 +318,7 @@ async def delete_project(
 ) -> None:
     service = ProjectService(session, settings)
     await service.delete_project(project_id=project_id, owner=current_owner)
+    await invalidate_project_caches(request, project_id)
     return None
 
 
@@ -319,6 +330,7 @@ async def delete_project(
     summary="Internal workflow hook for Workspace/Review state coordination",
 )
 async def transition_project_workflow(
+    request: Request,
     project_id: uuid.UUID,
     payload: WorkflowTransitionRequest,
     actor: AuthenticatedUser = Depends(require_owner_or_freelancer),
@@ -327,12 +339,15 @@ async def transition_project_workflow(
 ) -> ProjectResponse:
     service = ProjectService(session, settings)
     if payload.target_status == "IN_PROGRESS":
-        return await service.start_work(project_id=project_id, actor=actor)
-    if payload.target_status == "CHANGES_REQUESTED":
-        return await service.request_changes(project_id=project_id, owner=actor)
-    return await service.complete_project(
-        project_id=project_id,
-        owner=actor,
-        approval_verified=payload.approval_verified,
-    )
+        result = await service.start_work(project_id=project_id, actor=actor)
+    elif payload.target_status == "CHANGES_REQUESTED":
+        result = await service.request_changes(project_id=project_id, owner=actor)
+    else:
+        result = await service.complete_project(
+            project_id=project_id,
+            owner=actor,
+            approval_verified=payload.approval_verified,
+        )
+    await invalidate_project_caches(request, project_id)
+    return result
 

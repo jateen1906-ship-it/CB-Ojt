@@ -281,15 +281,12 @@ class ProjectResponse(BaseModel):
 
     @model_validator(mode="after")
     def _fill_frontend_aliases(self) -> ProjectResponse:
-        if not self.repo:
-            slug = self.title.lower().replace(" ", "-")[:30]
-            self.repo = f"codebridge/{slug}"
+        # ``repo`` stays None until a real GitHub repository is connected (GitHub Service owns
+        # that link); ``freelancerName`` is only set when the caller resolved a real name.
         if not self.updatedAt:
             self.updatedAt = self.updated_at
         if not self.tags:
             self.tags = self.required_skills
-        if not self.freelancerName and self.active_assignment:
-            self.freelancerName = str(self.active_assignment.freelancer_id)
         return self
 
 

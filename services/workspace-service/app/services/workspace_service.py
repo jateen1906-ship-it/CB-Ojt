@@ -509,55 +509,88 @@ class WorkspaceService:
             if not resolved_target.is_relative_to(ws_dir) or not resolved_target.exists():
                 raise ValidationError("target_path does not exist within workspace directory.")
 
+        use_container = self._settings.WORKSPACE_DOCKER_MODE == "docker"
+        if not use_container and not self._settings.host_test_execution_allowed:
+            raise ConflictError(
+                "Automated test execution requires the isolated container runtime, which is not "
+                "available on this deployment. Run the tests locally and describe the results in "
+                "your submission notes.",
+                error_code="TEST_RUNTIME_UNAVAILABLE",
+            )
+
+        if use_container:
+            # Paths are relative to the container mount (/workspace).
+            target_arg = (
+                resolved_target.relative_to(ws_dir).as_posix() if resolved_target is not None else None
+            )
+            python_bin = "python"
+        else:
+            target_arg = str(resolved_target) if resolved_target is not None else None
+            python_bin = sys.executable
+
         if payload.runner == "pytest":
-            cmd = [sys.executable, "-m", "pytest", "-q"]
-            if resolved_target is not None:
-                cmd.append(str(resolved_target))
+            cmd = [python_bin, "-m", "pytest", "-q"]
+            if target_arg is not None:
+                cmd.append(target_arg)
         elif payload.runner == "unittest":
             if resolved_target is not None and resolved_target.is_file():
-                cmd = [sys.executable, "-m", "unittest", str(resolved_target)]
-            elif resolved_target is not None:
-                cmd = [sys.executable, "-m", "unittest", "discover", "-s", str(resolved_target)]
+                cmd = [python_bin, "-m", "unittest", target_arg or ""]
+            elif target_arg is not None:
+                cmd = [python_bin, "-m", "unittest", "discover", "-s", target_arg]
             else:
-                cmd = [sys.executable, "-m", "unittest", "discover"]
+                cmd = [python_bin, "-m", "unittest", "discover"]
+        elif use_container:
+            cmd = ["npm", "test", "--", "--watchAll=false"]
         else:
             npm_bin = shutil.which("npm")
             if not npm_bin:
                 raise ValidationError("npm runner is not available in this environment.")
             cmd = [npm_bin, "test", "--", "--watchAll=false"]
 
-        safe_env = {
-            "PATH": os.environ.get("PATH", ""),
-            "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
-            "TEMP": os.environ.get("TEMP", ""),
-            "TMP": os.environ.get("TMP", ""),
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTHONUNBUFFERED": "1",
-        }
-
         started = time.perf_counter()
         timed_out = False
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(ws_dir),
-                env=safe_env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            try:
-                stdout_bytes, _ = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=float(payload.timeout_seconds),
+        if use_container:
+            if not ws.container_id or ws.status != WorkspaceStatus.RUNNING:
+                raise ConflictError(
+                    "Start the workspace before running tests.",
+                    error_code="INVALID_WORKSPACE_STATE",
                 )
-                exit_code = int(proc.returncode or 0)
-            except TimeoutError:
-                timed_out = True
-                proc.kill()
-                stdout_bytes, _ = await proc.communicate()
-                exit_code = 124
-        except OSError as exc:
-            raise DockerRuntimeError("Failed to start workspace test runner.") from exc
+            exec_fn = getattr(self._docker, "exec_in_container", None)
+            if exec_fn is None:
+                raise DockerRuntimeError("Container runtime does not support test execution.")
+            exit_code, stdout_bytes, timed_out = await exec_fn(
+                ws.container_id, cmd, timeout_seconds=payload.timeout_seconds
+            )
+        else:
+            safe_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+                "TEMP": os.environ.get("TEMP", ""),
+                "TMP": os.environ.get("TMP", ""),
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONUNBUFFERED": "1",
+            }
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=str(ws_dir),
+                    env=safe_env,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                try:
+                    stdout_bytes, _ = await asyncio.wait_for(
+                        proc.communicate(),
+                        timeout=float(payload.timeout_seconds),
+                    )
+                    exit_code = int(proc.returncode or 0)
+                except TimeoutError:
+                    timed_out = True
+                    proc.kill()
+                    stdout_bytes, _ = await proc.communicate()
+                    exit_code = 124
+            except OSError as exc:
+                raise DockerRuntimeError("Failed to start workspace test runner.") from exc
 
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
         raw_output = (stdout_bytes or b"").decode("utf-8", errors="replace")[-8000:]

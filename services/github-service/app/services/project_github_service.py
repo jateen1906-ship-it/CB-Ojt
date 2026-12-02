@@ -101,6 +101,50 @@ class ProjectGitHubService:
             )
         return connection, repo_link
 
+    async def _require_readable_active_repo_and_connection(
+        self,
+        *,
+        project_id: uuid.UUID,
+        auth_ctx: AuthContext,
+        request_id: str,
+    ) -> tuple[GitHubConnection, ProjectRepository]:
+        """Read-only access for the project owner or the actively assigned freelancer.
+
+        The OAuth token always belongs to the owner's connection and never leaves this service.
+        """
+        project = await self._project_client.get_project(
+            project_id,
+            bearer_token=auth_ctx.bearer_token,
+            request_id=request_id,
+        )
+        is_owner = auth_ctx.user.role == UserRole.OWNER and project.owner_id == auth_ctx.user.id
+        is_assigned_freelancer = (
+            auth_ctx.user.role == UserRole.FREELANCER
+            and project.is_actively_assigned_freelancer(auth_ctx.user.id)
+        )
+        if not (is_owner or is_assigned_freelancer):
+            raise ForbiddenError(
+                "Only the project owner or actively assigned freelancer may read this repository."
+            )
+        repo_link = await self._project_repo_repo.get_active_by_project_id(project_id)
+        if repo_link is None:
+            raise NotFoundError(
+                "No active GitHub repository is connected to this project.",
+                error_code="PROJECT_REPOSITORY_NOT_FOUND",
+            )
+        connection = await self._connection_repo.get_by_id(repo_link.github_connection_id)
+        if (
+            connection is None
+            or connection.status != GitHubConnectionStatus.ACTIVE
+            or connection.owner_id != repo_link.owner_id
+            or connection.owner_id != project.owner_id
+        ):
+            raise NotFoundError(
+                "No active GitHub OAuth connection was found for this project.",
+                error_code="GITHUB_CONNECTION_NOT_FOUND",
+            )
+        return connection, repo_link
+
     async def get_project_status(
         self,
         *,
@@ -193,9 +237,9 @@ class ProjectGitHubService:
         per_page: int,
         request_id: str,
     ) -> BranchListResponse:
-        """Read-only branch list for an owner's connected project repository."""
+        """Read-only branch list for the owner or actively assigned freelancer."""
         valid_page, capped_per_page = self._validate_pagination(page=page, per_page=per_page)
-        connection, repo_link = await self._require_owned_active_repo_and_connection(
+        connection, repo_link = await self._require_readable_active_repo_and_connection(
             project_id=project_id,
             auth_ctx=auth_ctx,
             request_id=request_id,
@@ -220,7 +264,7 @@ class ProjectGitHubService:
         """Read-only repository file/directory contents after path and ref validation."""
         normalized_path = normalize_repo_path(raw_path)
         validated_ref = validate_git_ref(raw_ref)
-        connection, repo_link = await self._require_owned_active_repo_and_connection(
+        connection, repo_link = await self._require_readable_active_repo_and_connection(
             project_id=project_id,
             auth_ctx=auth_ctx,
             request_id=request_id,
@@ -250,7 +294,7 @@ class ProjectGitHubService:
         normalized_path = normalize_repo_path(raw_path) if raw_path is not None else None
         effective_path = normalized_path if normalized_path else None
 
-        connection, repo_link = await self._require_owned_active_repo_and_connection(
+        connection, repo_link = await self._require_readable_active_repo_and_connection(
             project_id=project_id,
             auth_ctx=auth_ctx,
             request_id=request_id,

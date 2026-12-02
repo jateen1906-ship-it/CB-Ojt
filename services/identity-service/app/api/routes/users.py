@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
@@ -73,37 +73,59 @@ async def save_owner_profile(
 @talent_router.get(
     "/matches/{project_id}",
     status_code=status.HTTP_200_OK,
-    summary="Get recommended developer matches for a project",
+    summary="List freelancer candidates for a project, ranked by skill overlap",
 )
 async def get_talent_matches(
     project_id: uuid.UUID,
+    skills: str | None = Query(
+        default=None,
+        max_length=1000,
+        description="Comma-separated required skills of the project, used for ranking.",
+    ),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[dict[str, Any]]:
+    """Return real public freelancer profiles only.
+
+    ``matchScore`` is the share of the requested skills the freelancer lists (0-100); when no
+    skills are supplied it is ``None``. Ratings, rates and GitHub verification are not tracked
+    by Identity Service and are therefore never invented.
+    """
+    wanted = {item.strip().lower() for item in (skills or "").split(",") if item.strip()}
     service = ProfileService(session)
-    res = await service.list_public_freelancers(page=1, page_size=20)
-    items = []
+    res = await service.list_public_freelancers(page=1, page_size=50)
+    items: list[dict[str, Any]] = []
     for f in res.items:
-        items.append({
-            "id": str(f.id),
-            "userId": str(f.user_id),
-            "user_id": str(f.user_id),
-            "name": f.full_name or "Senior Engineer",
-            "fullName": f.full_name or "Senior Engineer",
-            "full_name": f.full_name or "Senior Engineer",
-            "headline": f.bio if f.bio else "Full-Stack Engineer with microservices expertise",
-            "bio": f.bio if f.bio else "Specialized in Python, FastAPI, React, and cloud architectures.",
-            "skills": f.skills if f.skills else ["Python", "FastAPI", "React", "TypeScript"],
-            "experienceYears": f.experience_years if f.experience_years > 0 else 4,
-            "experience": f"{f.experience_years if f.experience_years > 0 else 4} years",
-            "availability": str(f.availability.value if hasattr(f.availability, 'value') else f.availability or "AVAILABLE").lower(),
-            "rating": 4.9,
-            "hourlyRate": 35,
-            "minBudget": 1000,
-            "githubVerified": True,
-            "isVerified": True,
-            "isShortlisted": False,
-            "matchScore": 95,
-        })
+        freelancer_skills = list(f.skills or [])
+        overlap = sorted(s for s in freelancer_skills if s.lower() in wanted)
+        score = round(100 * len(overlap) / len(wanted)) if wanted else None
+        availability = str(getattr(f.availability, "value", f.availability) or "").lower()
+        items.append(
+            {
+                "id": str(f.user_id),
+                "profileId": str(f.id),
+                "userId": str(f.user_id),
+                "user_id": str(f.user_id),
+                "name": f.full_name,
+                "fullName": f.full_name,
+                "full_name": f.full_name,
+                "headline": f.bio or "",
+                "bio": f.bio or "",
+                "skills": freelancer_skills,
+                "matchedSkills": overlap,
+                "experienceYears": f.experience_years,
+                "experience": f"{f.experience_years} years",
+                "availability": availability,
+                "rating": None,
+                "hourlyRate": None,
+                "minBudget": None,
+                "githubVerified": False,
+                "isVerified": bool(f.is_verified),
+                "isShortlisted": False,
+                "matchScore": score,
+            }
+        )
+    if wanted:
+        items.sort(key=lambda item: (-(item["matchScore"] or 0), item["fullName"].lower()))
     return items
 
 

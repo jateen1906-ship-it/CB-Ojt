@@ -236,6 +236,37 @@ class RealDockerAdapter:
             raise DockerRuntimeError("Failed to retrieve workspace container logs.") from exc
 
 
+    async def exec_in_container(
+        self, container_id: str, cmd: list[str], *, timeout_seconds: int
+    ) -> tuple[int, bytes, bool]:
+        """Run a command inside the sandbox container; returns (exit_code, output, timed_out)."""
+        # coreutils `timeout` enforces the limit inside the container so nothing keeps running.
+        wrapped = ["timeout", "--signal=KILL", str(int(timeout_seconds)), *cmd]
+
+        def _exec() -> tuple[int, bytes]:
+            client = self._get_docker_client()
+            container = client.containers.get(container_id)
+            result = container.exec_run(
+                wrapped,
+                workdir="/workspace",
+                user="65534:65534",
+                environment={"PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1", "CI": "true"},
+                demux=False,
+            )
+            return int(result.exit_code if result.exit_code is not None else 1), result.output or b""
+
+        try:
+            exit_code, output = await asyncio.wait_for(
+                asyncio.to_thread(_exec), timeout=float(timeout_seconds) + 15.0
+            )
+        except TimeoutError:
+            return 124, b"", True
+        except Exception as exc:
+            raise DockerRuntimeError("Failed to execute tests inside the workspace container.") from exc
+        # 137 = SIGKILL from `timeout --signal=KILL`.
+        return exit_code, output, exit_code in {124, 137}
+
+
 def build_docker_adapter(settings: Settings) -> DockerRuntimeAdapter:
     """Instantiate configured Docker runtime adapter."""
     if settings.WORKSPACE_DOCKER_MODE == "docker":

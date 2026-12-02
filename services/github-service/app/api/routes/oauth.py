@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse
@@ -22,6 +23,7 @@ from app.core.dependencies import (
     require_owner,
 )
 from app.core.encryption import TokenEncryptionService
+from app.core.exceptions import GitHubServiceError
 from app.core.security import get_request_id
 from app.schemas.common import ErrorResponse
 from app.schemas.oauth import GitHubConnectionDisconnectResponse, OAuthCallbackResponse
@@ -76,6 +78,49 @@ async def initiate_github_oauth(
 
 
 @router.get(
+    "/oauth/authorize-url",
+    summary="Create a GitHub OAuth authorization URL for browser clients (OWNER only)",
+    description=(
+        "Same checks and single-use state as /oauth/authorize, but returns the GitHub URL as "
+        "JSON so single-page apps (which cannot attach a Bearer token to a top-level "
+        "navigation) can redirect the browser themselves."
+    ),
+    responses={
+        401: {"model": ErrorResponse, "description": "Unauthorized."},
+        403: {"model": ErrorResponse, "description": "Forbidden (OWNER & ownership required)."},
+        404: {"model": ErrorResponse, "description": "Project not found."},
+    },
+)
+async def create_github_oauth_url(
+    request: Request,
+    project_id: uuid.UUID = Query(..., description="CodeBridge project UUID being connected."),
+    auth_ctx: AuthContext = Depends(require_owner),
+    session: AsyncSession = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+    encryption_service: TokenEncryptionService = Depends(get_encryption_service),
+    project_client: ProjectClient = Depends(get_project_client),
+    github_client: GitHubHTTPClient = Depends(get_github_client),
+) -> JSONResponse:
+    service = GitHubOAuthService(
+        session=session,
+        settings=settings,
+        encryption_service=encryption_service,
+        project_client=project_client,
+        github_client=github_client,
+    )
+    authorize_url = await service.initiate_oauth(
+        project_id=project_id,
+        auth_ctx=auth_ctx,
+        request_id=get_request_id(request),
+    )
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={"authorize_url": authorize_url},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get(
     "/oauth/callback",
     response_model=None,
     summary="Handle GitHub OAuth callback and persist encrypted owner token",
@@ -113,13 +158,25 @@ async def handle_github_oauth_callback(
         project_client=project_client,
         github_client=github_client,
     )
-    payload, redirect_url = await service.handle_callback(
-        code=code,
-        state=state,
-        oauth_error=error,
-        optional_auth_ctx=optional_auth_ctx,
-        query_keys=set(request.query_params.keys()),
-    )
+    try:
+        payload, redirect_url = await service.handle_callback(
+            code=code,
+            state=state,
+            oauth_error=error,
+            optional_auth_ctx=optional_auth_ctx,
+            query_keys=set(request.query_params.keys()),
+        )
+    except GitHubServiceError as exc:
+        # Browser flow: send the user back to the app with a safe error code instead of a raw
+        # JSON error page. API clients (no failure URL configured) still get the JSON error.
+        if not settings.FRONTEND_OAUTH_FAILURE_URL:
+            raise
+        failure_query = urlencode({"status": "error", "code": exc.error_code})
+        return RedirectResponse(
+            url=f"{settings.FRONTEND_OAUTH_FAILURE_URL}?{failure_query}",
+            status_code=status.HTTP_302_FOUND,
+            headers={"Cache-Control": "no-store"},
+        )
     if redirect_url is not None:
         return RedirectResponse(
             url=redirect_url,
