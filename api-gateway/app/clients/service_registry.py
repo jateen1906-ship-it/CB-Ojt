@@ -138,6 +138,7 @@ def build_service_registry(settings: Settings) -> ServiceRegistry:
             (
                 ("/projects", 100),
                 ("/tasks", 100),
+                ("/applications", 100),
             ),
         ),
         (
