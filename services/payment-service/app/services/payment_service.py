@@ -295,6 +295,90 @@ class PaymentService:
         )
         return response
 
+    @property
+    def razorpay_live(self) -> bool:
+        return bool(self.razorpay_client and not self.razorpay_client.is_mock_mode)
+
+    async def create_escrow_checkout(
+        self, *, escrow_id: uuid.UUID, actor: AuthenticatedUser
+    ) -> dict:
+        """Create a Razorpay order for an escrow so the owner can pay through Checkout."""
+        escrow = await self.repo.get_escrow_by_id(escrow_id, for_update=True)
+        if escrow is None:
+            raise NotFoundError()
+        self._require_owner_or_admin_for_escrow(escrow, actor)
+        if escrow.status != EscrowStatus.CREATED.value:
+            raise ConflictError(
+                f"Cannot pay for escrow in {escrow.status} status.", error_code="INVALID_ESCROW_STATE"
+            )
+        amount_paise = int((escrow.amount * 100).to_integral_value())
+        if not self.razorpay_live:
+            return {"mode": "simulated", "amount_paise": amount_paise, "currency": escrow.currency}
+
+        try:
+            order = self.razorpay_client._real_client.order.create(  # type: ignore[union-attr]
+                data={
+                    "amount": amount_paise,
+                    "currency": escrow.currency or "INR",
+                    "receipt": f"escrow_{str(escrow.id)[:30]}",
+                    "notes": {"escrow_id": str(escrow.id), "project_id": str(escrow.project_id)},
+                }
+            )
+        except Exception as exc:
+            raise ConflictError(
+                "Razorpay could not create the order. Check the Razorpay keys.",
+                error_code="RAZORPAY_ORDER_FAILED",
+            ) from exc
+        order_id = str(order["id"])
+        escrow.funding_reference = order_id
+        escrow.updated_at = _utcnow()
+        await self.session.commit()
+        return {
+            "mode": "razorpay",
+            "key_id": self.razorpay_client._key_id,  # type: ignore[union-attr]
+            "order_id": order_id,
+            "amount_paise": amount_paise,
+            "currency": escrow.currency or "INR",
+        }
+
+    async def verify_escrow_checkout(
+        self,
+        *,
+        escrow_id: uuid.UUID,
+        razorpay_order_id: str,
+        razorpay_payment_id: str,
+        razorpay_signature: str,
+        actor: AuthenticatedUser,
+        request_id: str | None,
+    ) -> EscrowPaymentResponse:
+        """Verify the Checkout signature, then fund (and hold, if assigned) the escrow."""
+        if not self.razorpay_live:
+            raise ConflictError("Razorpay is not configured.", error_code="RAZORPAY_DISABLED")
+        escrow = await self.repo.get_escrow_by_id(escrow_id)
+        if escrow is None:
+            raise NotFoundError()
+        self._require_owner_or_admin_for_escrow(escrow, actor)
+        if escrow.funding_reference != razorpay_order_id:
+            raise ConflictError("This payment does not belong to the escrow.", error_code="ORDER_MISMATCH")
+        if not self.razorpay_client.verify_payment_signature(  # type: ignore[union-attr]
+            razorpay_order_id=razorpay_order_id,
+            razorpay_payment_id=razorpay_payment_id,
+            razorpay_signature=razorpay_signature,
+        ):
+            raise ForbiddenError("Invalid Razorpay payment signature.")
+        return await self.fund_escrow(
+            escrow_id=escrow_id,
+            payload=FundEscrowRequest(
+                payment_method_reference=f"razorpay:{razorpay_payment_id}"[:128],
+                hold_if_assigned=True,
+                notes=f"Paid via Razorpay ({razorpay_order_id})",
+            ),
+            actor=actor,
+            idempotency_key=f"rzp-{razorpay_payment_id}",
+            request_id=request_id,
+            funding_ref=razorpay_payment_id,
+        )
+
     async def fund_escrow(
         self,
         *,
@@ -303,6 +387,7 @@ class PaymentService:
         actor: AuthenticatedUser,
         idempotency_key: str | None,
         request_id: str | None,
+        funding_ref: str | None = None,
     ) -> EscrowPaymentResponse:
         op_key = f"fund:{escrow_id}"
         req_hash = hash_request_payload({"escrow_id": str(escrow_id), **payload.model_dump()})
@@ -336,7 +421,7 @@ class PaymentService:
         now = _utcnow()
         should_hold = payload.hold_if_assigned and escrow.freelancer_id is not None
         next_status = EscrowStatus.HELD.value if should_hold else EscrowStatus.FUNDED.value
-        ref = f"sim_fund_{uuid.uuid4().hex[:12]}"
+        ref = funding_ref or f"sim_fund_{uuid.uuid4().hex[:12]}"
 
         escrow.status = next_status
         escrow.funding_reference = ref

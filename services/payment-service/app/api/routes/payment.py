@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
 from app.core.dependencies import require_authenticated, require_owner_or_admin
-from app.core.exceptions import ForbiddenError, ValidationError
+from app.core.exceptions import ConflictError, ForbiddenError, ValidationError
 from app.models.payment import EscrowMilestone, EscrowPayment
 from app.core.security import AuthenticatedUser
 from app.schemas.payment import (
@@ -141,11 +141,48 @@ async def fund_escrow(
     actor: AuthenticatedUser = Depends(require_owner_or_admin),
     session: AsyncSession = Depends(get_db_session),
 ) -> EscrowPaymentResponse:
-    return await _service(request, session).fund_escrow(
+    service = _service(request, session)
+    if service.razorpay_live and actor.role != "ADMIN":
+        raise ConflictError(
+            "Pay through Razorpay Checkout to fund this escrow.", error_code="RAZORPAY_REQUIRED"
+        )
+    return await service.fund_escrow(
         escrow_id=escrow_id,
         payload=payload,
         actor=actor,
         idempotency_key=idempotency_key,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.post("/escrows/{escrow_id}/checkout", summary="Create a Razorpay order for an escrow (OWNER)")
+async def create_escrow_checkout(
+    escrow_id: uuid.UUID,
+    request: Request,
+    actor: AuthenticatedUser = Depends(require_owner_or_admin),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict:
+    return await _service(request, session).create_escrow_checkout(escrow_id=escrow_id, actor=actor)
+
+
+@router.post(
+    "/escrows/{escrow_id}/checkout/verify",
+    response_model=EscrowPaymentResponse,
+    summary="Verify Razorpay Checkout payment and fund the escrow (OWNER)",
+)
+async def verify_escrow_checkout(
+    escrow_id: uuid.UUID,
+    payload: MilestoneVerifyRequest,
+    request: Request,
+    actor: AuthenticatedUser = Depends(require_owner_or_admin),
+    session: AsyncSession = Depends(get_db_session),
+) -> EscrowPaymentResponse:
+    return await _service(request, session).verify_escrow_checkout(
+        escrow_id=escrow_id,
+        razorpay_order_id=payload.razorpay_order_id,
+        razorpay_payment_id=payload.razorpay_payment_id,
+        razorpay_signature=payload.razorpay_signature,
+        actor=actor,
         request_id=getattr(request.state, "request_id", None),
     )
 
