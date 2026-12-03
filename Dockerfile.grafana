@@ -4,7 +4,7 @@
 FROM grafana/grafana-oss:11.3.0
 
 ENV GF_PATHS_CONFIG=/etc/grafana/grafana.ini \
-    GF_INSTALL_PLUGINS=""
+    GF_INSTALL_PLUGINS="" \n    GF_FEATURE_TOGGLES_ENABLE=postgresDSUsePGX
 
 COPY infrastructure/monitoring/grafana/grafana.render.ini /etc/grafana/grafana.ini
 COPY infrastructure/monitoring/grafana/provisioning/datasources /etc/grafana/provisioning/datasources
