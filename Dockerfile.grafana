@@ -4,7 +4,7 @@
 FROM grafana/grafana-oss:12.4.3
 
 ENV GF_PATHS_CONFIG=/etc/grafana/grafana.ini \
-    GF_INSTALL_PLUGINS="" \
+    GF_INSTALL_PLUGINS=""
 
 COPY infrastructure/monitoring/grafana/grafana.render.ini /etc/grafana/grafana.ini
 COPY infrastructure/monitoring/grafana/provisioning/datasources /etc/grafana/provisioning/datasources
