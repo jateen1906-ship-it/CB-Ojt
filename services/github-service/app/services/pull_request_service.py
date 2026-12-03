@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import uuid
@@ -139,13 +140,24 @@ class PullRequestService:
         base_sha = ref["object"]["sha"]
         base_commit = await self._gh("GET", f"/repos/{full}/git/commits/{base_sha}", token)
 
-        tree = []
-        for path, data in files:
-            blob = await self._gh(
-                "POST", f"/repos/{full}/git/blobs", token,
-                json={"content": base64.b64encode(data).decode(), "encoding": "base64"},
-            )
-            tree.append({"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]})
+        # Text files go inline in the tree (no API call each); binaries are uploaded as blobs
+        # concurrently. A sequential blob per file timed out on large (600+ file) uploads.
+        sem = asyncio.Semaphore(8)
+
+        async def entry(path: str, data: bytes) -> dict:
+            if b"\x00" not in data[:8192]:
+                try:
+                    return {"path": path, "mode": "100644", "type": "blob", "content": data.decode("utf-8")}
+                except UnicodeDecodeError:
+                    pass
+            async with sem:
+                blob = await self._gh(
+                    "POST", f"/repos/{full}/git/blobs", token,
+                    json={"content": base64.b64encode(data).decode(), "encoding": "base64"},
+                )
+            return {"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]}
+
+        tree = list(await asyncio.gather(*(entry(p, d) for p, d in files)))
         new_tree = await self._gh(
             "POST", f"/repos/{full}/git/trees", token, json={"base_tree": base_commit["tree"]["sha"], "tree": tree}
         )
